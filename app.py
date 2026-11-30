@@ -311,6 +311,7 @@ tab_list = [
     "🎯 Feasibility & Price Simulator",
     "📍 Smart Location Matchmaker",
     "💰 Cloud Kitchen Economics",
+    "🗣️ Reviews & Dish Signals",
     "🔬 Model Lab & Transparency"
 ]
 if show_vault:
@@ -678,10 +679,84 @@ with tabs[2]:
         st.altair_chart(profit_chart, use_container_width=True)
         st.caption("✨ Factored in: 22% aggregator commission, food prep materials, rent, and kitchen staff salaries.")
 
+        st.markdown('<div class="card-title" style="margin-top: 22px;"><span>🎲</span> Monte Carlo Cash-Flow Risk (12 months)</div>', unsafe_allow_html=True)
+        st.caption("Illustrative operating cash before startup investment. Inputs vary independently; this scenario model is not a forecast from historical operating data.")
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            expected_daily_orders = st.slider("Expected orders per day", 10, 250, 50, 5)
+            order_volatility = st.slider("Order-volume variability (%)", 5, 60, 25, 5) / 100
+        with mc2:
+            ingredient_inflation = st.slider("Annual ingredient-cost increase (%)", 0, 30, 8, 1) / 100
+            commission_rate = st.slider("Aggregator commission (%)", 15, 35, 22, 1) / 100
+        rng = np.random.default_rng(42)
+        simulations, months = 2000, 12
+        monthly_orders = np.maximum(0, rng.normal(expected_daily_orders, max(1, expected_daily_orders * order_volatility), (simulations, months))) * 30
+        monthly_food_cost = np.clip(food_cost_pct + rng.normal(0, 0.025, (simulations, months)), 0.15, 0.65)
+        monthly_basket = np.maximum(50, rng.normal(avg_basket, avg_basket * 0.08, (simulations, months)))
+        commission_draw = np.clip(rng.normal(commission_rate, 0.02, (simulations, months)), 0.10, 0.45)
+        inflation_path = (1 + ingredient_inflation) ** (np.arange(months) / 12)
+        monthly_contribution = monthly_basket * (1 - monthly_food_cost * inflation_path - commission_draw)
+        monthly_net = monthly_orders * monthly_contribution - fixed_costs
+        cumulative_cash = np.cumsum(monthly_net, axis=1)
+        ending_cash = cumulative_cash[:, -1]
+        p10, p50, p90 = np.percentile(ending_cash, [10, 50, 90])
+        chance_positive = (ending_cash > 0).mean() * 100
+        risk_cols = st.columns(4)
+        risk_cols[0].metric("P10 ending cash", f"₹{p10:,.0f}")
+        risk_cols[1].metric("P50 ending cash", f"₹{p50:,.0f}")
+        risk_cols[2].metric("P90 ending cash", f"₹{p90:,.0f}")
+        risk_cols[3].metric("Chance of positive cash", f"{chance_positive:.1f}%")
+        fan = pd.DataFrame({"Month": np.arange(1, months + 1), "P10": np.percentile(cumulative_cash, 10, axis=0), "P50": np.percentile(cumulative_cash, 50, axis=0), "P90": np.percentile(cumulative_cash, 90, axis=0)})
+        fan_long = fan.melt("Month", var_name="Scenario", value_name="CumulativeCash")
+        st.altair_chart(alt.Chart(fan_long).mark_line().encode(x=alt.X("Month:Q", title="Month"), y=alt.Y("CumulativeCash:Q", title="Cumulative cash (₹)"), color=alt.Color("Scenario:N", scale=alt.Scale(domain=["P10", "P50", "P90"], range=["#f43f5e", "#818cf8", "#10b981"])), tooltip=["Month", "Scenario", alt.Tooltip("CumulativeCash:Q", format=",.0f")]).properties(height=240), use_container_width=True)
+
 # =====================================================================
-# TAB 4: MODEL LAB & TRANSPARENCY (ACADEMIC VERIFICATION)
+# TAB 4: REVIEW TEXT & DISH OPPORTUNITY SIGNALS
 # =====================================================================
 with tabs[3]:
+    st.markdown("### 🗣️ Review & Dish Opportunity Signals")
+    st.caption("Uses the dataset's dish_liked and reviews_list fields. Sentiment is a transparent keyword heuristic, so treat it as a directional signal rather than a trained NLP model.")
+    insight_location = st.selectbox("Neighborhood to analyze", metadata['locations'], key="insight_location")
+    insight_df = df_raw[df_raw['location'].eq(insight_location)]
+    import re
+    from collections import Counter
+    dish_counts = Counter()
+    for value in insight_df['dish_liked'].dropna():
+        dish_counts.update(d.strip().lower() for d in str(value).split(',') if d.strip() and d.strip().lower() not in {"nan", "none"})
+    dish_rows = [{"Dish": name.title(), "Mentions": count} for name, count in dish_counts.most_common(12)]
+    if dish_rows:
+        st.markdown("#### Most-mentioned dishes")
+        st.dataframe(pd.DataFrame(dish_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("No dish preference data is available for this neighborhood.")
+
+    aspect_terms = {
+        "Food & taste": ("food", "taste", "flavour", "flavor", "biryani", "dish", "meal"),
+        "Delivery & packaging": ("delivery", "packaging", "packed", "leak", "cold", "order"),
+        "Portion & value": ("portion", "quantity", "value", "price", "cost", "expensive", "affordable"),
+        "Service": ("service", "staff", "waiter", "slow", "rude", "friendly", "service")
+    }
+    positive = ("good", "great", "excellent", "love", "loved", "tasty", "delicious", "amazing", "best", "fresh", "friendly", "affordable")
+    negative = ("bad", "poor", "worst", "terrible", "bland", "cold", "leak", "late", "slow", "rude", "expensive", "pathetic", "disappoint")
+    aspect_rows = []
+    for label, terms in aspect_terms.items():
+        mentions = pos = neg = 0
+        for raw_text in insight_df['reviews_list'].dropna().astype(str):
+            text = raw_text.lower()
+            hits = sum(len(re.findall(r"\b" + re.escape(term) + r"\b", text)) for term in terms)
+            if hits:
+                mentions += 1
+                pos += int(any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in positive))
+                neg += int(any(re.search(r"\b" + re.escape(word) + r"\b", text) for word in negative))
+        aspect_rows.append({"Aspect": label, "Reviews mentioning aspect": mentions, "Positive keyword reviews": pos, "Negative keyword reviews": neg, "Negative share of polarity mentions (%)": round(100 * neg / (pos + neg), 1) if pos + neg else 0})
+    st.markdown("#### Review aspect signals")
+    st.dataframe(pd.DataFrame(aspect_rows), use_container_width=True, hide_index=True)
+    st.caption(f"Based on {len(insight_df):,} venue listings in {insight_location}. Reviews can repeat across listings; counts are directional and are not deduplicated review-level statistics.")
+
+# =====================================================================
+# TAB 5: MODEL LAB & TRANSPARENCY (ACADEMIC VERIFICATION)
+# =====================================================================
+with tabs[4]:
     st.markdown("""
     <div style="margin-bottom: 20px;">
         <div style="font-size: 20px; font-weight: 800; color: #fff;">🔬 Academic Model Lab & Verification</div>
@@ -722,10 +797,10 @@ with tabs[3]:
         st.image("eda_overview.png", caption="EDA Overview: Ratings, Target Balance, Online Delivery & Pricing Distribution", use_container_width=True)
 
 # =====================================================================
-# TAB 5: VIVA DEFENSE VAULT (PRIVATE)
+# TAB 6: VIVA DEFENSE VAULT (PRIVATE)
 # =====================================================================
 if show_vault:
-    with tabs[4]:
+    with tabs[5]:
         st.markdown("""
         <div style="background: rgba(234, 179, 8, 0.08); border: 1px solid rgba(234, 179, 8, 0.25); border-radius: 12px; padding: 18px; margin-bottom: 20px;">
             <div style="font-weight: 800; color: #fde047; font-size: 15px;">🔒 Confidential Student Viva Defense Preparation</div>
